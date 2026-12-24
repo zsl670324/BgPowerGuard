@@ -26,6 +26,8 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // 使用本机 Android debug keystore 为 release 签名，保证 APK 可直接安装并与调试版同签名覆盖升级
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
