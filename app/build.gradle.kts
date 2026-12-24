@@ -12,8 +12,8 @@ android {
         applicationId = "app.bgpower"
         minSdk = 31
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.0"
+        versionCode = 11
+        versionName = "2.1"
     }
 
     buildFeatures {
@@ -50,4 +50,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // 液态玻璃 UI（AGSL 折射/模糊，随系统浅色/深色自适应取色）
+    implementation("com.github.styropyr0:PrismalAGSL:v1.0.7")
 }

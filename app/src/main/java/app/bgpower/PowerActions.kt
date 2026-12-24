@@ -59,10 +59,12 @@ object PowerActions {
     fun recommend(
         apps: List<AppPower>,
         thirdParty: Set<String>,
-        restricted: Set<String> = emptySet()
+        restricted: Set<String> = emptySet(),
+        safe: Set<String> = emptySet()
     ): List<AppPower> {
+        val excluded = Prefs.PROTECTED + safe
         return apps.filter { app ->
-            app.packages.any { it !in Prefs.PROTECTED && it !in restricted } && app.suspicious
+            app.packages.any { it !in excluded && it !in restricted } && app.suspicious
         }.sortedByDescending { it.wakelockMah + it.bgMah + it.fgsMah }
     }
 
@@ -70,13 +72,13 @@ object PowerActions {
     fun smartCommands(
         pkgs: Collection<String>,
         removeWhitelist: Collection<String> = emptyList(),
-        adaptivePowerSaver: Boolean = true
+        adaptivePowerSaver: Boolean = true,
+        safe: Set<String> = emptySet()
     ): List<Array<String>> {
+        val excluded = Prefs.PROTECTED + safe
         val cmds = ArrayList<Array<String>>()
-        pkgs.forEach { cmds += profileCommands(it, Profile.STANDARD) }
-        removeWhitelist.forEach {
-            if (it !in pkgs && it !in Prefs.PROTECTED) cmds += ShellCommands.dozeWhitelistRemove(it)
-        }
+        pkgs.filter { it !in excluded }.forEach { cmds += profileCommands(it, Profile.STANDARD) }
+        removeWhitelist.filter { it !in excluded }.forEach { cmds += ShellCommands.dozeWhitelistRemove(it) }
         cmds += ShellCommands.killAll()
         if (adaptivePowerSaver) cmds += ShellCommands.adaptivePowerSaver(true)
         return cmds

@@ -11,6 +11,7 @@ object Prefs {
     private const val NAME = "bgpower_prefs"
     private const val KEY_RESTRICTED = "restricted_pkgs"
     private const val KEY_LEVELS = "restricted_levels"
+    private const val KEY_SAFE = "user_safe_pkgs"
     private const val KEY_ORIG_WHITELIST = "orig_whitelist"
     private const val KEY_LOG = "log"
 
@@ -91,6 +92,22 @@ object Prefs {
             restricted(c).forEach { map[it] = "standard" }
         }
         return map
+    }
+
+    /** 用户手动添加的免限制白名单：一键优化 / 批量限制 / 单应用限制都会跳过 */
+    fun safeList(c: Context): Set<String> =
+        sp(c).getStringSet(KEY_SAFE, emptySet()) ?: emptySet()
+
+    fun setSafeList(c: Context, pkgs: Set<String>) {
+        sp(c).edit().putStringSet(KEY_SAFE, pkgs).apply()
+    }
+
+    fun toggleSafe(c: Context, pkg: String): Boolean {
+        val s = safeList(c).toMutableSet()
+        val added = s.add(pkg)
+        if (!added) s.remove(pkg)
+        setSafeList(c, s)
+        return added
     }
 
     fun saveLevels(c: Context, map: Map<String, String>) {

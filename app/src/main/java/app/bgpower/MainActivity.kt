@@ -71,6 +71,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.styropyr0.prismal.PrismalBackdrop
+import com.styropyr0.prismal.sources.prismalGlassLayer
+import com.styropyr0.prismal.sources.rememberPrismalGlassLayer
 
 data class Palette(
     val green: Color,
@@ -130,6 +133,9 @@ class GuardVm(val ctx: Context) {
     var labels by mutableStateOf(emptyMap<String, String>())
     var restricted by mutableStateOf(Prefs.restricted(ctx))
     var levels by mutableStateOf(Prefs.levels(ctx))
+    var safePkgs by mutableStateOf(Prefs.safeList(ctx))
+    var dozeInput by mutableStateOf("")
+    var safeInput by mutableStateOf("")
     var logs by mutableStateOf(Prefs.logs(ctx))
     var busy by mutableStateOf(false)
     var msg by mutableStateOf("")
@@ -212,6 +218,32 @@ class GuardVm(val ctx: Context) {
 
     fun levelOf(pkg: String): String? = levels[pkg]
 
+    fun isSafe(pkg: String): Boolean = pkg in Prefs.PROTECTED || pkg in safePkgs
+
+    /** 手动加入 / 移出免限制白名单 */
+    fun toggleSafe(pkg: String) {
+        if (!ShellCommands.pkgSafe(pkg)) { msg = "包名格式不正确"; return }
+        val added = Prefs.toggleSafe(ctx, pkg)
+        safePkgs = Prefs.safeList(ctx)
+        val text = if (added) "已将 $pkg 加入免限制白名单（一键优化不会触碰）"
+        else "已将 $pkg 移出免限制白名单"
+        msg = text
+        Prefs.log(ctx, text)
+    }
+
+    /** 手动把应用加入系统 Doze 白名单 */
+    fun addDozeWhitelist(raw: String) {
+        val pkg = raw.trim()
+        if (!ShellCommands.pkgSafe(pkg)) { msg = "请输入正确的包名（如 com.example.app）"; return }
+        showConfirm(
+            "加入 Doze 白名单",
+            "允许 $pkg 在息屏深度休眠时保持后台运行，可能增加耗电。",
+            listOf(ShellCommands.dozeWhitelistAdd(pkg))
+        ) { ok, fail ->
+            if (ok > 0 && fail == 0) dozeInput = ""
+        }
+    }
+
     fun userWhitelist(): Set<String> = whitelist["user"]?.toSet() ?: emptySet()
 
     fun originalWhitelist(): Set<String> = Prefs.originalWhitelist(ctx)
@@ -258,12 +290,13 @@ class GuardVm(val ctx: Context) {
             whitelist = wl
             restricted = Prefs.restricted(ctx)
             levels = Prefs.levels(ctx)
+            safePkgs = Prefs.safeList(ctx)
             labels = buildLabels(tp + um.values.flatten() + wl.values.flatten())
             uid = PowerBridge.uid()
             busy = false
             lastRefreshAt = System.currentTimeMillis()
             msg = "已刷新 · ${a.size} 个 UID / ${tp.size} 个第三方应用 · 待处理 " +
-                "${PowerActions.recommend(a, tp.toSet(), restricted).size} 个"
+                "${PowerActions.recommend(a, tp.toSet(), restricted, safePkgs).size} 个"
         }
     }
 
@@ -311,8 +344,8 @@ class GuardVm(val ctx: Context) {
     }
 
     fun applyProfile(pkgs: Collection<String>, profile: Profile, onlySelected: Boolean = false) {
-        val list = pkgs.filter { ShellCommands.pkgSafe(it) }.distinct()
-        if (list.isEmpty()) { msg = "没有可处理的应用"; return }
+        val list = pkgs.filter { ShellCommands.pkgSafe(it) && !isSafe(it) }.distinct()
+        if (list.isEmpty()) { msg = "所选应用均在保护/白名单中，未执行限制"; return }
         val cmds = list.flatMap { PowerActions.profileCommands(it, profile) }
         val names = list.joinToString("、") { label(it) }
         showConfirm(
@@ -357,10 +390,11 @@ class GuardVm(val ctx: Context) {
     }
 
     fun smartOptimize() {
-        val rec = PowerActions.recommend(apps, thirdParty.toSet(), restricted)
-            .mapNotNull { it.packages.firstOrNull { p -> p !in Prefs.PROTECTED && p !in restricted } }
-        val cmds = PowerActions.smartCommands(rec, userWhitelist() - Prefs.PROTECTED)
-        if (rec.isEmpty()) { msg = "当前未检测到明显持续耗电的后台应用"; return }
+        val excluded = Prefs.PROTECTED + safePkgs
+        val rec = PowerActions.recommend(apps, thirdParty.toSet(), restricted, safePkgs)
+            .mapNotNull { it.packages.firstOrNull { p -> p !in excluded && p !in restricted } }
+        val cmds = PowerActions.smartCommands(rec, userWhitelist() - excluded, safe = safePkgs)
+        if (rec.isEmpty()) { msg = "当前没有待处理的后台耗电应用（白名单已排除）"; return }
         showConfirm(
             "一键省电优化",
             "将限制以下高耗电应用的后台活动、清理缓存进程并开启自适应省电：\n" +
@@ -420,6 +454,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PowerBridge.init(application)
+        // 状态栏图标颜色随浅色/深色主题切换
+        val dark = resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
+            .isAppearanceLightStatusBars = !dark
+        androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
+            .isAppearanceLightNavigationBars = !dark
         setContent {
             // 浅色 / 深色随系统自动切换
             val dark = isSystemInDarkTheme()
@@ -451,14 +493,21 @@ fun GuardScreen() {
     }
 
     val pal = appPalette()
+    val backdrop = rememberPrismalGlassLayer()
     val tabs = listOf("耗电诊断", "应用管控", "系统策略", "操作日志")
+    Box(Modifier.fillMaxSize()) {
+    GlassBackground(Modifier.fillMaxSize().prismalGlassLayer(backdrop))
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             Column {
                 TopAppBar(
+                    colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Transparent
+                    ),
                     title = {
                         Column {
-                            Text("后台省电管家", fontWeight = FontWeight.Bold)
+                            Text("联想省电管家", fontWeight = FontWeight.Bold)
                             Text(
                                 when (vm.shizuku) {
                                     ShizukuState.READY -> "Shizuku 已授权 · shell uid ${vm.uid}"
@@ -481,7 +530,11 @@ fun GuardScreen() {
                         }
                     }
                 )
-                TabRow(selectedTabIndex = vm.tab) {
+                TabRow(
+                    selectedTabIndex = vm.tab,
+                    containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ) {
                     tabs.forEachIndexed { i, t ->
                         Tab(selected = vm.tab == i, onClick = {
                             vm.tab = i
@@ -519,21 +572,22 @@ fun GuardScreen() {
                 }
             }
             when (vm.tab) {
-                0 -> DiagnosticsTab(vm)
-                1 -> AppsTab(vm)
-                2 -> SystemTab(vm)
-                3 -> LogsTab(vm)
+                0 -> DiagnosticsTab(vm, backdrop)
+                1 -> AppsTab(vm, backdrop)
+                2 -> SystemTab(vm, backdrop)
+                3 -> LogsTab(vm, backdrop)
             }
         }
     }
+    }
 
-    vm.detail?.let { DetailDialog(vm, it) }
-    vm.confirm?.let { c -> ConfirmDialog(c, vm) }
-    UpdateDialog(vm)
+    vm.detail?.let { DetailDialog(vm, it, backdrop) }
+    vm.confirm?.let { c -> ConfirmDialog(c, vm, backdrop) }
+    UpdateDialog(vm, backdrop)
 }
 
 @Composable
-fun UpdateDialog(vm: GuardVm) {
+fun UpdateDialog(vm: GuardVm, backdrop: PrismalBackdrop) {
     when (val st = vm.updateState) {
         is UpdateState.Available -> AlertDialog(
             onDismissRequest = { vm.updateState = UpdateState.Idle },
@@ -549,7 +603,8 @@ fun UpdateDialog(vm: GuardVm) {
                 }
             },
             confirmButton = {
-                Button(onClick = { vm.downloadUpdate(st.info) }) { Text("下载并安装") }
+                GlassActionButton(text = "下载并安装", backdrop = backdrop,
+                    onClick = { vm.downloadUpdate(st.info) })
             },
             dismissButton = {
                 Row {
@@ -592,11 +647,9 @@ fun UpdateDialog(vm: GuardVm) {
 }
 
 @Composable
-fun ShizukuCard(vm: GuardVm) {
+fun ShizukuCard(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
-        containerColor = if (vm.ready) pal.okCard else pal.warnCard
-    )) {
+    GlassCard(backdrop, tint = if (vm.ready) pal.okCard else pal.warnCard) {
         Column(Modifier.padding(14.dp)) {
             Text(
                 when (vm.shizuku) {
@@ -636,10 +689,10 @@ fun SectionTitle(text: String) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun InfoCard(vm: GuardVm) {
+fun InfoCard(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
     val s = vm.summary
-    Card(Modifier.fillMaxWidth()) {
+    GlassCard(backdrop) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("本次放电统计", fontWeight = FontWeight.Bold)
@@ -664,7 +717,14 @@ fun InfoCard(vm: GuardVm) {
 
 @Composable
 fun StatChip(label: String, value: String) {
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+    val dark = isSystemInDarkTheme()
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = if (dark) 0.12f else 0.28f),
+        shape = RoundedCornerShape(10.dp),
+        border = androidx.compose.foundation.BorderStroke(
+            0.8.dp, MaterialTheme.colorScheme.outline.copy(alpha = if (dark) 0.18f else 0.24f)
+        )
+    ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(value, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -673,15 +733,15 @@ fun StatChip(label: String, value: String) {
 }
 
 @Composable
-fun DiagnosticsTab(vm: GuardVm) {
+fun DiagnosticsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { ShizukuCard(vm) }
-        item { InfoCard(vm) }
+        item { ShizukuCard(vm, backdrop) }
+        item { InfoCard(vm, backdrop) }
         item {
-            val suspects = PowerActions.recommend(vm.apps, vm.thirdParty.toSet(), vm.restricted)
+            val suspects = PowerActions.recommend(vm.apps, vm.thirdParty.toSet(), vm.restricted, vm.safePkgs)
             val already = vm.restricted.size
-            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = pal.warnCard)) {
+            GlassCard(backdrop, tint = pal.warnCard) {
                 Column(Modifier.padding(12.dp)) {
                     Text("后台耗电诊断", fontWeight = FontWeight.Bold, color = pal.amber)
                     Spacer(Modifier.height(4.dp))
@@ -692,9 +752,12 @@ fun DiagnosticsTab(vm: GuardVm) {
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
-                    Button(onClick = { vm.smartOptimize() }, enabled = vm.ready && suspects.isNotEmpty()) {
-                        Text(if (suspects.isEmpty()) "全部候选已处理" else "一键优化后台耗电（${suspects.size} 个候选）")
-                    }
+                    GlassActionButton(
+                        text = if (suspects.isEmpty()) "全部候选已处理" else "一键优化后台耗电（${suspects.size} 个候选）",
+                        backdrop = backdrop,
+                        enabled = vm.ready && suspects.isNotEmpty(),
+                        onClick = { vm.smartOptimize() }
+                    )
                 }
             }
         }
@@ -709,11 +772,12 @@ fun DiagnosticsTab(vm: GuardVm) {
                 onClick = { vm.openDetail(app) },
                 actionLabel = app.packages.firstOrNull { it in vm.restricted }
                     ?.let { levelTag(vm.levelOf(it)) } ?: "限制",
-                actionEnabled = vm.ready && app.packages.any { it !in Prefs.PROTECTED },
+                actionEnabled = vm.ready && app.packages.any { !vm.isSafe(it) },
                 onAction = {
-                    val pkg = app.packages.firstOrNull { it !in Prefs.PROTECTED } ?: return@PowerRow
+                    val pkg = app.packages.firstOrNull { !vm.isSafe(it) } ?: return@PowerRow
                     vm.applyProfile(listOf(pkg), Profile.STANDARD)
-                }
+                },
+                backdrop = backdrop
             )
         }
         if (vm.summary.wakeupReasons.isNotEmpty()) {
@@ -736,9 +800,10 @@ fun PowerRow(
     onClick: () -> Unit,
     actionLabel: String? = null,
     actionEnabled: Boolean = true,
-    onAction: () -> Unit = {}
+    onAction: () -> Unit = {},
+    backdrop: PrismalBackdrop
 ) {
-    Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    GlassCard(backdrop, onClick = onClick) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -770,10 +835,7 @@ fun PowerRow(
                 Spacer(Modifier.height(6.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     tags.take(3).forEach {
-                        Surface(color = appPalette().tagBg, shape = RoundedCornerShape(6.dp)) {
-                            Text(it, fontSize = 10.sp, color = appPalette().tagText,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
-                        }
+                        GlassChip(it, color = appPalette().amber)
                     }
                 }
             }
@@ -782,7 +844,7 @@ fun PowerRow(
 }
 
 @Composable
-fun AppsTab(vm: GuardVm) {
+fun AppsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
     val third = vm.thirdParty
     val wl = vm.userWhitelist()
@@ -792,6 +854,7 @@ fun AppsTab(vm: GuardVm) {
         if (vm.sortByDrain) list.sortedByDescending { vm.powerOf(it) }
         else list.sortedBy { vm.label(it) }
     }
+    val coreProtected = Prefs.PROTECTED
 
     Column {
         OutlinedTextField(
@@ -812,7 +875,11 @@ fun AppsTab(vm: GuardVm) {
         }
         if (vm.selected.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { vm.applyProfile(vm.selected, Profile.STANDARD, true) }) { Text("批量限制 (${vm.selected.size})") }
+                GlassActionButton(
+                    text = "批量限制 (${vm.selected.size})",
+                    backdrop = backdrop,
+                    onClick = { vm.applyProfile(vm.selected, Profile.STANDARD, true) }
+                )
                 OutlinedButton(onClick = { vm.restore(vm.selected) }) { Text("恢复") }
             }
         }
@@ -823,8 +890,10 @@ fun AppsTab(vm: GuardVm) {
                 val isRestricted = pkg in vm.restricted
                 val level = vm.levelOf(pkg)
                 val isWhite = pkg in wl
-                val isProtected = pkg in Prefs.PROTECTED
-                Card(Modifier.fillMaxWidth()) {
+                val isProtected = vm.isSafe(pkg)
+                val isCore = pkg in coreProtected
+                val inUserSafe = pkg in vm.safePkgs
+                GlassCard(backdrop) {
                     Row(
                         Modifier.padding(horizontal = 8.dp, vertical = 6.dp).fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -837,6 +906,7 @@ fun AppsTab(vm: GuardVm) {
                             Text(
                                 pkg + " · " + "%.1f mAh".format(vm.powerOf(pkg)) +
                                     (if (isWhite) " · Doze白名单" else "") +
+                                    (if (inUserSafe) " · 免限制白名单" else "") +
                                     (if (isRestricted) " · ${levelTag(level)}" else ""),
                                 fontSize = 10.sp,
                                 color = if (isWhite) pal.amber else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -850,17 +920,19 @@ fun AppsTab(vm: GuardVm) {
                             Text("强停", fontSize = 11.sp)
                         }
                     }
-                    if (isRestricted || !isProtected) {
+                    if (isRestricted || !isProtected || inUserSafe) {
                         Row(
                             Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (isRestricted) {
-                                Surface(color = pal.restrictedBg, shape = RoundedCornerShape(6.dp)) {
-                                    Text(levelTag(level), fontSize = 11.sp, color = pal.restrictedText,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp))
+                            if (inUserSafe) {
+                                TextButton(onClick = { vm.toggleSafe(pkg) }) {
+                                    Text("移出白名单", fontSize = 11.sp)
                                 }
+                            }
+                            if (isRestricted) {
+                                GlassChip(levelTag(level), color = pal.green, fontSize = 11.sp)
                                 if (!isProtected && level != "strict") {
                                     OutlinedButton(onClick = { vm.applyProfile(listOf(pkg), Profile.STRICT) }, enabled = vm.ready) {
                                         Text("升级严格", fontSize = 11.sp)
@@ -873,15 +945,23 @@ fun AppsTab(vm: GuardVm) {
                                 OutlinedButton(onClick = { vm.applyProfile(listOf(pkg), Profile.MILD) }, enabled = vm.ready) {
                                     Text("温和", fontSize = 11.sp)
                                 }
-                                Button(onClick = { vm.applyProfile(listOf(pkg), Profile.STANDARD) }, enabled = vm.ready) {
-                                    Text("标准限制", fontSize = 11.sp)
-                                }
+                                GlassActionButton(
+                                    text = "标准限制",
+                                    backdrop = backdrop,
+                                    enabled = vm.ready,
+                                    onClick = { vm.applyProfile(listOf(pkg), Profile.STANDARD) }
+                                )
                                 OutlinedButton(onClick = { vm.applyProfile(listOf(pkg), Profile.STRICT) }, enabled = vm.ready) {
                                     Text("严格", fontSize = 11.sp)
                                 }
                                 if (isWhite) {
                                     TextButton(onClick = { vm.restore(listOf(pkg)) }, enabled = vm.ready) {
                                         Text("恢复", fontSize = 11.sp)
+                                    }
+                                }
+                                if (!inUserSafe) {
+                                    TextButton(onClick = { vm.toggleSafe(pkg) }) {
+                                        Text("加白", fontSize = 11.sp)
                                     }
                                 }
                             }
@@ -894,23 +974,25 @@ fun AppsTab(vm: GuardVm) {
 }
 
 @Composable
-fun SystemTab(vm: GuardVm) {
+fun SystemTab(vm: GuardVm, backdrop: PrismalBackdrop) {
     val userWl = vm.userWhitelist()
     val origWl = vm.originalWhitelist()
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Card(Modifier.fillMaxWidth()) {
+            GlassCard(backdrop) {
                 Column(Modifier.padding(12.dp)) {
                     Text("在线更新（GitHub Releases）", fontWeight = FontWeight.Bold)
                     Text("当前版本 v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { vm.checkUpdate(true) },
+                        GlassActionButton(
+                            text = if (vm.updateState is UpdateState.Checking) "检查中…" else "检查新版本",
+                            backdrop = backdrop,
                             enabled = vm.updateState !is UpdateState.Checking &&
-                                vm.updateState !is UpdateState.Downloading
-                        ) { Text(if (vm.updateState is UpdateState.Checking) "检查中…" else "检查新版本") }
+                                vm.updateState !is UpdateState.Downloading,
+                            onClick = { vm.checkUpdate(true) }
+                        )
                         when (val st = vm.updateState) {
                             is UpdateState.Available -> Text("发现 v${st.info.versionName}",
                                 color = appPalette().amber, fontSize = 12.sp)
@@ -921,13 +1003,75 @@ fun SystemTab(vm: GuardVm) {
             }
         }
         item {
-            Card(Modifier.fillMaxWidth()) {
+            GlassCard(backdrop) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("免限制白名单（自定义保护）", fontWeight = FontWeight.Bold)
+                    Text(
+                        "加入后一键优化、批量限制与单应用限制都会跳过该应用；也可在「应用管控」中点「加白」。",
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = vm.safeInput,
+                            onValueChange = { vm.safeInput = it },
+                            label = { Text("输入包名，如 com.example.app") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            val p = vm.safeInput.trim()
+                            if (ShellCommands.pkgSafe(p)) {
+                                vm.toggleSafe(p)
+                                vm.safeInput = ""
+                            } else vm.msg = "请输入正确的包名"
+                        }) { Text("加入") }
+                    }
+                    val suggestions = vm.thirdParty.filter {
+                        vm.safeInput.isNotBlank() && (it.contains(vm.safeInput, true) ||
+                            vm.label(it).contains(vm.safeInput, true)) && it !in vm.safePkgs && it !in Prefs.PROTECTED
+                    }.take(4)
+                    suggestions.forEach { p ->
+                        TextButton(onClick = {
+                            vm.toggleSafe(p)
+                            vm.safeInput = ""
+                        }) { Text("+ ${vm.label(p)} ($p)", fontSize = 10.sp) }
+                    }
+                    if (vm.safePkgs.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("已加入：", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        vm.safePkgs.sorted().forEach { p ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Text("${vm.label(p)} ($p)", fontSize = 11.sp, modifier = Modifier.weight(1f),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                TextButton(onClick = { vm.toggleSafe(p) }) { Text("移除", fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            GlassCard(backdrop) {
                 Column(Modifier.padding(12.dp)) {
                     Text("Doze 用户白名单", fontWeight = FontWeight.Bold)
                     Text(
                         "白名单中的应用不受深度休眠限制，是息屏耗电的常见来源。建议移出非必要应用（电话/短信/闹钟/VPN 等已受保护）。",
                         fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = vm.dozeInput,
+                            onValueChange = { vm.dozeInput = it },
+                            label = { Text("手动添加包名到 Doze 白名单") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { vm.addDozeWhitelist(vm.dozeInput) }, enabled = vm.ready) {
+                            Text("添加")
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     if (userWl.isEmpty()) Text("当前用户白名单为空", fontSize = 12.sp)
                     userWl.sorted().forEach { pkg ->
@@ -945,7 +1089,7 @@ fun SystemTab(vm: GuardVm) {
                                         listOf(ShellCommands.dozeWhitelistRemove(pkg))
                                     )
                                 },
-                                enabled = vm.ready && pkg !in Prefs.PROTECTED
+                                enabled = vm.ready && !vm.isSafe(pkg)
                             ) { Text("移出", fontSize = 11.sp) }
                         }
                     }
@@ -968,7 +1112,7 @@ fun SystemTab(vm: GuardVm) {
             }
         }
         item {
-            Card(Modifier.fillMaxWidth()) {
+            GlassCard(backdrop) {
                 Column(Modifier.padding(12.dp)) {
                     Text("全局省电开关", fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
@@ -998,7 +1142,7 @@ fun SystemTab(vm: GuardVm) {
             }
         }
         item {
-            Card(Modifier.fillMaxWidth()) {
+            GlassCard(backdrop) {
                 Column(Modifier.padding(12.dp)) {
                     Text("使用说明与风险提示", fontWeight = FontWeight.Bold)
                     Text(
@@ -1032,7 +1176,7 @@ fun RowButton(title: String, desc: String, enabled: Boolean, onClick: () -> Unit
 }
 
 @Composable
-fun LogsTab(vm: GuardVm) {
+fun LogsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
     Column {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1047,8 +1191,14 @@ fun LogsTab(vm: GuardVm) {
         Spacer(Modifier.height(8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(vm.logs, key = { it.time + it.text }) { l ->
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isSystemInDarkTheme()) 0.16f else 0.36f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(
+                        0.8.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Column(Modifier.padding(10.dp)) {
                         Text("${l.time}  ${if (l.ok) "成功" else "含失败"}", fontSize = 10.sp,
                             color = if (l.ok) pal.green else pal.red)
@@ -1061,7 +1211,7 @@ fun LogsTab(vm: GuardVm) {
 }
 
 @Composable
-fun ConfirmDialog(c: ConfirmState, vm: GuardVm) {
+fun ConfirmDialog(c: ConfirmState, vm: GuardVm, backdrop: PrismalBackdrop) {
     AlertDialog(
         onDismissRequest = { vm.confirm = null },
         title = { Text(c.title) },
@@ -1074,13 +1224,15 @@ fun ConfirmDialog(c: ConfirmState, vm: GuardVm) {
                 if (c.commands.size > 10) Text("  … 其余 ${c.commands.size - 10} 条", fontSize = 10.sp)
             }
         },
-        confirmButton = { Button(onClick = { vm.executeConfirmed() }) { Text("确认执行") } },
+        confirmButton = {
+            GlassActionButton(text = "确认执行", backdrop = backdrop, onClick = { vm.executeConfirmed() })
+        },
         dismissButton = { TextButton(onClick = { vm.confirm = null }) { Text("取消") } }
     )
 }
 
 @Composable
-fun DetailDialog(vm: GuardVm, app: AppPower) {
+fun DetailDialog(vm: GuardVm, app: AppPower, backdrop: PrismalBackdrop) {
     val pal = appPalette()
     val pkg = app.packages.firstOrNull()
     AlertDialog(
