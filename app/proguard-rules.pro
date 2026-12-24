@@ -1,0 +1,3 @@
+-keep interface app.bgpower.IPowerGuardService
+-keep class app.bgpower.IPowerGuardService$Stub { *; }
+-keep class app.bgpower.PowerGuardService { *; }
