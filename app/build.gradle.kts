@@ -1,7 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// 正式签名信息从本地 local.properties 读取（不入库）
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -22,12 +30,31 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        create("release") {
+            val path = localProps.getProperty("keystore.file")
+            val ks = if (path.isNullOrBlank()) null else rootProject.file(path)
+            if (ks != null && ks.exists()) {
+                storeFile = ks
+                storePassword = localProps.getProperty("keystore.storePassword")
+                keyAlias = localProps.getProperty("keystore.keyAlias")
+                keyPassword = localProps.getProperty("keystore.keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            // 本机有正式 keystore 时 debug 也用正式签名，方便覆盖安装正式版
+            if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // 使用本机 Android debug keystore 为 release 签名，保证 APK 可直接安装并与调试版同签名覆盖升级
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (signingConfigs.getByName("release").storeFile != null)
+                signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
     }
 
