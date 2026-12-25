@@ -44,6 +44,9 @@
 
 ## 更新日志
 
+### v2.3
+- 检查更新改走 releases.atom（不限流），根治 api.github.com 未认证限流 403；atom 失败自动回退 API
+
 ### v2.2
 - 在线更新网络优化：检查更新直连 api.github.com 失败/超时自动 fallback 国内镜像（gh-proxy.com、gh-proxy.org），超时 10 秒延长到 30 秒，全部失败后重试一次
 - APK 下载同样支持镜像 fallback（gh-proxy.com、gh-proxy.org、ghproxy.net），下载不完整自动切下一个源

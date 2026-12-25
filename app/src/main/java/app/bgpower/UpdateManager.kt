@@ -33,6 +33,20 @@ object UpdateManager {
         "https://gh-proxy.com/$API",
         "https://gh-proxy.org/$API"
     )
+
+    // releases.atom 是普通网页端点，不走 api.github.com 的未认证限流
+    // （60 次/小时/IP，代理/镜像共享出口极易撞 403，2026-12-25 实测）。
+    // 2026-12-25 实测直连与 gh-proxy.com/.org 镜像均可返回 atom；
+    // ghproxy.net 不支持 atom，只留作下载镜像。
+    private const val ATOM = "https://github.com/$OWNER/$REPO/releases.atom"
+    private val ATOM_ENDPOINTS = listOf(
+        ATOM,
+        "https://gh-proxy.com/$ATOM",
+        "https://gh-proxy.org/$ATOM"
+    )
+    // Release 附件名约定固定为 app-release.apk（v2.2 起），atom 里没有附件信息，
+    // 按 tag 拼下载地址；若以后改附件名，需同步改这里或回退 API 解析。
+    private const val APK_ASSET_NAME = "app-release.apk"
     private val DOWNLOAD_MIRRORS = listOf(
         "https://gh-proxy.com/",
         "https://gh-proxy.org/",
@@ -86,8 +100,51 @@ object UpdateManager {
         throw lastError ?: IllegalStateException("网络不可用")
     }
 
+    /** 从 releases.atom 解析最新 Release；失败抛异常，由调用方回退 API */
+    private fun fetchLatestFromAtom(): ReleaseInfo {
+        var lastError: Throwable? = null
+        for (endpoint in ATOM_ENDPOINTS) {
+            try {
+                val conn = openGet(endpoint, "application/atom+xml")
+                val code = conn.responseCode
+                if (code != 200) throw IllegalStateException("HTTP $code")
+                val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val entry = Regex("""<entry>(.*?)</entry>""", RegexOption.DOT_MATCHES_ALL)
+                    .find(xml)?.groupValues?.get(1)
+                    ?: throw IllegalStateException("atom 无条目")
+                val tag = Regex("""/releases/tag/(v?[\d.]+)""").find(entry)?.groupValues?.get(1)
+                    ?: Regex("""Repository/\d+/(v?[\d.]+)</id>""").find(entry)?.groupValues?.get(1)
+                    ?: throw IllegalStateException("atom 无版本号")
+                val version = tag.removePrefix("v")
+                val rawNotes = Regex("""<content[^>]*>(.*?)</content>""", RegexOption.DOT_MATCHES_ALL)
+                    .find(entry)?.groupValues?.get(1) ?: ""
+                val notes = rawNotes
+                    .replace(Regex("""&lt;[^&]*?&gt;"""), " ")
+                    .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                    .replace(Regex("""\s+"""), " ").trim().take(600)
+                return ReleaseInfo(
+                    versionName = version,
+                    apkUrl = "https://github.com/$OWNER/$REPO/releases/download/v$version/$APK_ASSET_NAME",
+                    notes = notes,
+                    htmlUrl = "https://github.com/$OWNER/$REPO/releases/tag/v$version",
+                    apkName = APK_ASSET_NAME
+                )
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("atom 不可用")
+    }
+
     fun checkUpdate(callback: (ReleaseInfo?, String?) -> Unit) {
         executor.execute {
+            // 先走 atom（不限流），失败再回退 api.github.com
+            try {
+                callback(fetchLatestFromAtom(), null)
+                return@execute
+            } catch (_: Throwable) {
+                // 继续走下面的 API 路径
+            }
             try {
                 val json = JSONObject(fetchLatestReleaseJson())
                 val tag = json.optString("tag_name", "")
