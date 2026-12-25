@@ -28,6 +28,23 @@ jobs:
         with:
           gradle-version: '8.14.3'
 
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_STOREPASSWORD: ${{ secrets.KEYSTORE_STOREPASSWORD }}
+          KEYSTORE_KEYALIAS: ${{ secrets.KEYSTORE_KEYALIAS }}
+          KEYSTORE_KEYPASSWORD: ${{ secrets.KEYSTORE_KEYPASSWORD }}
+        run: |
+          mkdir -p keystore
+          echo "$KEYSTORE_BASE64" | base64 -d > keystore/lenovo-powerguard.jks
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          keystore.file=keystore/lenovo-powerguard.jks
+          keystore.storePassword=$KEYSTORE_STOREPASSWORD
+          keystore.keyAlias=$KEYSTORE_KEYALIAS
+          keystore.keyPassword=$KEYSTORE_KEYPASSWORD
+          EOF
+
       - name: Build release APK
         run: gradle assembleRelease --no-daemon
 
