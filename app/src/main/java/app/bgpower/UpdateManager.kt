@@ -25,6 +25,22 @@ object UpdateManager {
     private const val OWNER = "zsl670324"
     private const val REPO = "BgPowerGuard"
     private const val API = "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
+
+    // 国内镜像（2026-12-25 实测）：gh-proxy.com / gh-proxy.org 可代理 api.github.com，
+    // ghproxy.net 只代理 github.com 下载（releases/archive/raw），不代理 API。
+    private val API_ENDPOINTS = listOf(
+        API,
+        "https://gh-proxy.com/$API",
+        "https://gh-proxy.org/$API"
+    )
+    private val DOWNLOAD_MIRRORS = listOf(
+        "https://gh-proxy.com/",
+        "https://gh-proxy.org/",
+        "https://ghproxy.net/"
+    )
+
+    private const val TIMEOUT_MS = 30_000
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "bgpower-update").apply { isDaemon = true }
     }
@@ -41,22 +57,39 @@ object UpdateManager {
         return 0
     }
 
+    private fun openGet(url: String, accept: String? = null): HttpURLConnection {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = "GET"
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", "BgPowerGuard/${BuildConfig.VERSION_NAME}")
+        if (accept != null) conn.setRequestProperty("Accept", accept)
+        conn.connectTimeout = TIMEOUT_MS
+        conn.readTimeout = TIMEOUT_MS
+        return conn
+    }
+
+    /** 依次尝试直连与镜像，全部失败后整体重试一次；返回响应文本 */
+    private fun fetchLatestReleaseJson(): String {
+        var lastError: Throwable? = null
+        repeat(2) {
+            for (endpoint in API_ENDPOINTS) {
+                try {
+                    val conn = openGet(endpoint, "application/vnd.github+json")
+                    val code = conn.responseCode
+                    if (code != 200) throw IllegalStateException("HTTP $code")
+                    return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } catch (t: Throwable) {
+                    lastError = t
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("网络不可用")
+    }
+
     fun checkUpdate(callback: (ReleaseInfo?, String?) -> Unit) {
         executor.execute {
             try {
-                val conn = URL(API).openConnection() as HttpURLConnection
-                conn.requestMethod = "GET"
-                conn.setRequestProperty("User-Agent", "BgPowerGuard/${BuildConfig.VERSION_NAME}")
-                conn.setRequestProperty("Accept", "application/vnd.github+json")
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 10_000
-                val code = conn.responseCode
-                if (code != 200) {
-                    callback(null, "GitHub 返回 HTTP $code")
-                    return@execute
-                }
-                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val json = JSONObject(text)
+                val json = JSONObject(fetchLatestReleaseJson())
                 val tag = json.optString("tag_name", "")
                 val version = Regex("""(\d+(\.\d+)+)""").find(tag)?.groupValues?.get(1)
                     ?: json.optString("name").let { Regex("""(\d+(\.\d+)+)""").find(it)?.groupValues?.get(1) }
@@ -94,55 +127,58 @@ object UpdateManager {
                     null
                 )
             } catch (t: Throwable) {
-                callback(null, "检查更新失败：${t.message}")
+                callback(null, "检查更新失败：${t.message}（直连与镜像均不可用）")
             }
         }
     }
 
-    /** 下载 APK 并调起系统安装器；进度 0..100，-1 表示未知 */
+    /** 下载 APK 并调起系统安装器；进度 0..100，-1 表示未知。直连失败自动切镜像 */
     fun downloadAndInstall(
         ctx: Context,
         info: ReleaseInfo,
         onProgress: (Int, String) -> Unit
     ) {
         executor.execute {
-            var file: File? = null
-            try {
-                onProgress(0, "正在连接…")
-                val conn = URL(info.apkUrl).openConnection() as HttpURLConnection
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "BgPowerGuard/${BuildConfig.VERSION_NAME}")
-                conn.connectTimeout = 15_000
-                conn.readTimeout = 30_000
-                val code = conn.responseCode
-                if (code != 200) throw IllegalStateException("HTTP $code")
-                val total = conn.contentLengthLong
-                val outFile = File(ctx.cacheDir, "update-${info.versionName}.apk")
-                if (outFile.exists()) outFile.delete()
-                FileOutputStream(outFile).use { out ->
-                    conn.inputStream.use { input ->
-                        val buf = ByteArray(16 * 1024)
-                        var read: Int
-                        var done = 0L
-                        while (input.read(buf).also { read = it } > 0) {
-                            out.write(buf, 0, read)
-                            done += read
-                            val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                            onProgress(pct, "已下载 ${done / 1024} KB" + if (total > 0) " / ${total / 1024} KB" else "")
+            val candidates = listOf(info.apkUrl) + DOWNLOAD_MIRRORS.map { it + info.apkUrl }
+            var lastError: Throwable? = null
+            for ((index, url) in candidates.withIndex()) {
+                try {
+                    onProgress(0, if (index == 0) "正在连接…" else "直连失败，切换镜像 $index…")
+                    val conn = openGet(url)
+                    val code = conn.responseCode
+                    if (code != 200) throw IllegalStateException("HTTP $code")
+                    val total = conn.contentLengthLong
+                    val outFile = File(ctx.cacheDir, "update-${info.versionName}.apk")
+                    if (outFile.exists()) outFile.delete()
+                    FileOutputStream(outFile).use { out ->
+                        conn.inputStream.use { input ->
+                            val buf = ByteArray(16 * 1024)
+                            var read: Int
+                            var done = 0L
+                            while (input.read(buf).also { read = it } > 0) {
+                                out.write(buf, 0, read)
+                                done += read
+                                val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                                onProgress(pct, "已下载 ${done / 1024} KB" + if (total > 0) " / ${total / 1024} KB" else "")
+                            }
                         }
                     }
+                    if (total > 0 && outFile.length() != total) {
+                        throw IllegalStateException("下载不完整 ${outFile.length()}/$total")
+                    }
+                    onProgress(100, "下载完成，正在调起安装…")
+                    val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(intent)
+                    return@execute
+                } catch (t: Throwable) {
+                    lastError = t
                 }
-                file = outFile
-                onProgress(100, "下载完成，正在调起安装…")
-                val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                ctx.startActivity(intent)
-            } catch (t: Throwable) {
-                onProgress(-1, "下载/安装失败：${t.message}")
             }
+            onProgress(-1, "下载/安装失败：${lastError?.message}（直连与镜像均不可用）")
         }
     }
 }

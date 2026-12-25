@@ -14,7 +14,7 @@
 - **手动白名单**：
   - 免限制白名单（自定义保护）：可在「应用管控」点「加白」或在「系统策略」输入包名添加，加入后一键优化 / 批量限制 / 单应用限制均跳过。
   - Doze 白名单手动添加：在「系统策略」输入包名，调用 `cmd deviceidle whitelist +<pkg>` 允许应用在息屏休眠时保持运行。
-- **在线更新**：对接 GitHub Releases 检查新版本并下载安装 APK。
+- **在线更新**：对接 GitHub Releases 检查新版本并下载安装 APK；直连失败自动切换国内镜像（gh-proxy.com / gh-proxy.org / ghproxy.net），超时 30 秒并重试。
 - **UI**：使用 PrismalAGSL（第三方 AGSL 液态玻璃插件）实现折射玻璃卡片、按钮与半透明胶囊标签，浅色 / 深色随系统自动切换。
 - **操作日志**：记录每条系统命令的执行结果。
 
@@ -41,3 +41,10 @@
 
 - `compileSdk 36` / `minSdk 31`，Kotlin 2.2.21 + AGP 8.13.0 + Compose Material3。
 - 依赖 `dev.rikka.shizuku:api:13.1.5` 与 `provider:13.1.5`。
+
+## 更新日志
+
+### v2.2
+- 在线更新网络优化：检查更新直连 api.github.com 失败/超时自动 fallback 国内镜像（gh-proxy.com、gh-proxy.org），超时 10 秒延长到 30 秒，全部失败后重试一次
+- APK 下载同样支持镜像 fallback（gh-proxy.com、gh-proxy.org、ghproxy.net），下载不完整自动切下一个源
+- 新增 GitHub Actions 云构建，推送后自动出 APK artifact
