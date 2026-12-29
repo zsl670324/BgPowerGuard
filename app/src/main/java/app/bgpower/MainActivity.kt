@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -453,6 +454,14 @@ fun levelTag(level: String?) = "已限制·${levelName(level)}"
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 崩溃留痕：写入操作日志，下次打开可在「操作日志」看到原因
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                Prefs.log(applicationContext, "崩溃：${e.javaClass.simpleName}: ${e.message}", ok = false)
+            } catch (_: Exception) { }
+            prevHandler?.uncaughtException(t, e)
+        }
         PowerBridge.init(application)
         // 状态栏图标颜色随浅色/深色主题切换
         val dark = resources.configuration.uiMode and
@@ -735,7 +744,10 @@ fun StatChip(label: String, value: String) {
 @Composable
 fun DiagnosticsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
     val pal = appPalette()
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = 48.dp)
+    ) {
         item { ShizukuCard(vm, backdrop) }
         item { InfoCard(vm, backdrop) }
         item {
@@ -762,7 +774,7 @@ fun DiagnosticsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
             }
         }
         item { SectionTitle("耗电排行（Top 20）") }
-        items(vm.apps.take(20), key = { it.uid }) { app ->
+        itemsIndexed(vm.apps.take(20), key = { i, app -> "${app.uid}-$i" }) { _, app ->
             PowerRow(
                 title = app.packages.firstOrNull()?.let { vm.label(it) } ?: "UID u0a${app.uid}",
                 sub = app.packages.joinToString(", ").ifBlank { "u0a${app.uid}" },
@@ -1190,7 +1202,7 @@ fun LogsTab(vm: GuardVm, backdrop: PrismalBackdrop) {
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(vm.logs, key = { it.time + it.text }) { l ->
+            itemsIndexed(vm.logs, key = { i, l -> "${l.time}-${l.text}-$i" }) { _, l ->
                 Surface(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = if (isSystemInDarkTheme()) 0.16f else 0.36f),
                     shape = RoundedCornerShape(10.dp),

@@ -191,7 +191,10 @@ object BatteryAnalyzer {
             }
         }
         flush()
-        return result.sortedByDescending { it.totalMah }
+        // 同一 UID 可能出现多条（多用户/分身），合并保留耗电最高一条，避免列表 key 重复崩溃
+        return result.groupBy { it.uid }
+            .map { (_, list) -> list.maxByOrNull { it.totalMah }!! }
+            .sortedByDescending { it.totalMah }
     }
 
     /** 提取某个 UID 在 batterystats 中的详细唤醒锁 / 任务 / 服务信息 */
